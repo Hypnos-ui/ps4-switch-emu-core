@@ -21,6 +21,9 @@
 #include <dirent.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <netinet/in.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -636,6 +639,13 @@ struct Options {
     int pad_type = 0;     ///< emulated controller type (kPadTypes / NpadStyleIndex)
     bool vibration = true; ///< controller rumble
     bool motion = true;    ///< gyro/accelerometer input
+    // Multiplayer (Settings > Multiplayer): indices into the mode / room book / nickname / port /
+    // room-size lists. The launcher writes the resolved values to multiplayer.txt for eden-cli.
+    int net_mode = 0; ///< 0: off, 1: host a room, 2: join a room
+    int net_room = 0;
+    int net_nick = 0;
+    int net_port = 0;
+    int net_slots = 0;
 };
 
 // /data/switch-emu/launcher.txt: the games tab's layout (Ps4LauncherLayout) and order, for all games.
@@ -735,6 +745,102 @@ int ReadControllers(int field) {
     return v[field];
 }
 
+// Multiplayer (launcher: Settings > Multiplayer). /data/switch-emu/rooms.txt is the room book: one
+// "name address port [password]" per line (name and password without spaces). The launcher writes
+// the chosen mode, room, nickname, port and size to multiplayer.txt; eden-cli reads it at startup
+// to host a room or join one. PS4 hosts and PC Eden rooms use the same ENet room protocol.
+constexpr const char* kRoomsFile = "/data/switch-emu/rooms.txt";
+constexpr const char* kMultiplayerFile = "/data/switch-emu/multiplayer.txt";
+constexpr int kNetModeCount = 3;
+static const char* const kNetModes[kNetModeCount] = {"Off", "Host room", "Join room"};
+constexpr int kNickCount = 8;
+static const char* const kNicknames[kNickCount] = {"PS4-1", "PS4-2", "PS4-3", "PS4-4", "PS4-Pro",
+                                                   "PS4-Slim", "Player1", "Player2"};
+constexpr int kRoomPortCount = 4;
+static const int kRoomPorts[kRoomPortCount] = {24872, 24873, 24874, 24875};
+constexpr int kRoomSlotCount = 4;
+static const int kRoomSlots[kRoomSlotCount] = {2, 4, 8, 16};
+constexpr int kMaxRooms = 32; ///< room book: Localhost + up to 31 entries from rooms.txt
+
+struct NetRoom {
+    std::string name, address, password;
+    int port = 24872;
+};
+std::vector<NetRoom> ListNetRooms() {
+    std::vector<NetRoom> rooms = {{"Localhost", "127.0.0.1", "", 24872}};
+    if (FILE* f = fopen(kRoomsFile, "r")) {
+        char line[256], name[64], addr[64], pass[64];
+        int port = 0;
+        while (fgets(line, sizeof(line), f)) {
+            if (line[0] == '#' || line[0] == '\n' || line[0] == '\r')
+                continue;
+            pass[0] = 0;
+            if (sscanf(line, "%63s %63s %d %63s", name, addr, &port, pass) >= 3 && port > 0 &&
+                port < 65536 && int(rooms.size()) < kMaxRooms)
+                rooms.push_back({name, addr, pass, port});
+        }
+        fclose(f);
+    }
+    return rooms;
+}
+
+// LAN discovery (Settings > Multiplayer > Find rooms): broadcast a short UDP probe on port 24873.
+// A PS4 hosting a room answers "EDENROOM <name> <port>"; replies are appended to rooms.txt so the
+// Room row can pick them without typing an IP address. PCs running Eden use the same room protocol
+// but no beacon, so their rooms still go into rooms.txt by hand (over FTP).
+constexpr int kRoomDiscoveryPort = 24873;
+int FindLanRooms() {
+    const int sock = socket(AF_INET, SOCK_DGRAM, 0);
+    if (sock < 0)
+        return 0;
+    int on = 1;
+    setsockopt(sock, SOL_SOCKET, SO_BROADCAST, &on, sizeof(on));
+    timeval tv{0, 250000};
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    sockaddr_in bcast{};
+    bcast.sin_family = AF_INET;
+    bcast.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+    bcast.sin_port = htons(kRoomDiscoveryPort);
+    constexpr const char* kProbe = "EDENROOM?";
+    sendto(sock, kProbe, strlen(kProbe), 0, (const sockaddr*)&bcast, sizeof(bcast));
+    std::vector<NetRoom> found;
+    char buf[256];
+    for (int i = 0; i < 4; i++) { // ~1 s of replies
+        sockaddr_in from{};
+        socklen_t flen = sizeof(from);
+        const int n = recvfrom(sock, buf, sizeof(buf) - 1, 0, (sockaddr*)&from, &flen);
+        if (n <= 0)
+            continue;
+        buf[n] = 0;
+        char name[64], ip[64];
+        int port = 0;
+        if (sscanf(buf, "EDENROOM %63s %d", name, &port) != 2 || port <= 0 || port >= 65536)
+            continue;
+        const auto* b = reinterpret_cast<const uint8_t*>(&from.sin_addr);
+        snprintf(ip, sizeof(ip), "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+        found.push_back({name, ip, "", port});
+    }
+    close(sock);
+    if (found.empty())
+        return 0;
+    std::vector<NetRoom> rooms = ListNetRooms();
+    int added = 0;
+    if (FILE* f = fopen(kRoomsFile, "a")) {
+        for (const NetRoom& r : found) {
+            bool known = false;
+            for (const NetRoom& e : rooms)
+                known |= e.name == r.name && e.address == r.address && e.port == r.port;
+            if (known || int(rooms.size()) >= kMaxRooms)
+                continue;
+            fprintf(f, "%s %s %d\n", r.name.c_str(), r.address.c_str(), r.port);
+            rooms.push_back(r);
+            added++;
+        }
+        fclose(f);
+    }
+    return added;
+}
+
 Options ReadOptions() {
     return {!FileExists("singlecore"), !FileExists("no-fastmem"), FileExists("cpu-unsafe"),
             !FileExists("null-renderer"), FileExists("profile"), FileExists("async-shaders"),
@@ -742,7 +848,7 @@ Options ReadOptions() {
             FileExists("gpu-high"), FileExists("cross-is-a"), FileExists("spread-threads"), ReadOverlay(0),
             ReadOverlay(1), FileExists("pin-threads"), ReadLocale(0), ReadLocale(1), 0, ReadGpuDriver(0),
             ReadGpuDriver(1), ReadGpuDriver(2) != 0, ReadControllers(0), ReadControllers(1),
-            ReadControllers(2), ReadControllers(3) != 0, ReadControllers(4) != 0};
+            ReadControllers(2), ReadControllers(3) != 0, ReadControllers(4) != 0, 0, 0, 0, 0, 0};
 }
 
 void WriteOptions(const Options& o) {
@@ -777,6 +883,22 @@ void WriteOptions(const Options& o) {
     if (FILE* f = fopen(kControllersSwitch, "w")) {
         fprintf(f, "%d %d %d %d %d\n", std::clamp(o.pad_players, 0, kMaxPlayers), std::clamp(o.pad_order, 0, 1),
                 std::clamp(o.pad_type, 0, kPadTypeCount - 1), o.vibration ? 1 : 0, o.motion ? 1 : 0);
+        fclose(f);
+    }
+    const std::vector<NetRoom> rooms = ListNetRooms();
+    const int ri = std::clamp(o.net_room, 0, int(rooms.size()) - 1);
+    const int mode = std::clamp(o.net_mode, 0, kNetModeCount - 1);
+    const int port_idx = std::clamp(o.net_port, 0, kRoomPortCount - 1);
+    const int slot_idx = std::clamp(o.net_slots, 0, kRoomSlotCount - 1);
+    const int nick_idx = std::clamp(o.net_nick, 0, kNickCount - 1);
+    if (FILE* f = fopen(kMultiplayerFile, "w")) {
+        fprintf(f, "mode=%d\n", mode);
+        fprintf(f, "nickname=%s\n", kNicknames[nick_idx]);
+        fprintf(f, "room=%s-Room\n", kNicknames[nick_idx]);
+        fprintf(f, "address=%s\n", mode == 1 ? "127.0.0.1" : rooms[size_t(ri)].address.c_str());
+        fprintf(f, "port=%d\n", mode == 1 ? kRoomPorts[port_idx] : rooms[size_t(ri)].port);
+        fprintf(f, "slots=%d\n", kRoomSlots[slot_idx]);
+        fprintf(f, "password=%s\n", rooms[size_t(ri)].password.c_str());
         fclose(f);
     }
 }
@@ -819,6 +941,11 @@ bool LoadOptionsFile(const std::string& path, Options& o) {
         else if (k == "pad_type") o.pad_type = std::clamp(value, 0, kPadTypeCount - 1);
         else if (k == "vibration") o.vibration = value != 0;
         else if (k == "motion") o.motion = value != 0;
+        else if (k == "net_mode") o.net_mode = std::clamp(value, 0, kNetModeCount - 1);
+        else if (k == "net_room") o.net_room = std::clamp(value, 0, kMaxRooms - 1);
+        else if (k == "net_nick") o.net_nick = std::clamp(value, 0, kNickCount - 1);
+        else if (k == "net_port") o.net_port = std::clamp(value, 0, kRoomPortCount - 1);
+        else if (k == "net_slots") o.net_slots = std::clamp(value, 0, kRoomSlotCount - 1);
     }
     fclose(f);
     return true;
@@ -829,11 +956,12 @@ void SaveOptionsFile(const std::string& path, const Options& o) {
         fprintf(f, "multicore=%d\nfastmem=%d\ncpu_unsafe=%d\ngraphics=%d\nprofile=%d\nasync_shaders=%d\nhandheld=%d\n"
                    "resolution=%d\ngpu_high=%d\ncross_is_a=%d\nspread_threads=%d\noverlay=%d\noverlay_corner=%d\n"
                    "pin_threads=%d\nregion=%d\nlanguage=%d\ndriver=%d\ngpu_layout=%d\nradv_mode=%d\ngpu_trace=%d\n"
-                   "pad_players=%d\npad_order=%d\npad_type=%d\nvibration=%d\nmotion=%d\n",
+                   "pad_players=%d\npad_order=%d\npad_type=%d\nvibration=%d\nmotion=%d\n"
+                   "net_mode=%d\nnet_room=%d\nnet_nick=%d\nnet_port=%d\nnet_slots=%d\n",
                 o.multicore, o.fastmem, o.cpu_unsafe, o.graphics, o.profile, o.async_shaders, o.handheld, o.resolution,
                 o.gpu_high, o.cross_is_a, o.spread_threads, o.overlay, o.overlay_corner, o.pin_threads, o.region,
                 o.language, o.driver, o.gpu_layout, o.radv_mode, o.gpu_trace, o.pad_players, o.pad_order,
-                o.pad_type, o.vibration, o.motion);
+                o.pad_type, o.vibration, o.motion, o.net_mode, o.net_room, o.net_nick, o.net_port, o.net_slots);
         fclose(f);
     }
 }
@@ -1152,7 +1280,8 @@ void ps4_menu_run() {
                kGpuTrace, kSaveDriver, kDeleteDriver, kClearGpuLogs, kDriverInfo, kPlayers, kPadOrder, kPadType,
                kVibration, kMotion, kControllerInfo, kButtons, kSpread, kPin, kMulticore, kFastmem, kAccuracy,
                kAsync, kProfiler, kBenchmarks, kInstall, kBackup, kUseGlobal, kOverlay, kOverlayCorner, kKeys,
-               kFirmware, kLayout, kSort, kAppVersion, kPs4Firmware };
+               kFirmware, kLayout, kSort, kAppVersion, kPs4Firmware,
+               kNetMode, kNetRoom, kNetNick, kNetPort, kNetSlots, kNetFind, kNetInfo };
     const std::string app_version = AppVersion(), ps4_firmware = Ps4Firmware();
     int& layout = prefs.layout;
     int shortcut = -1; // row layout: the selected shortcut below the games (-1: a game)
@@ -1191,7 +1320,8 @@ void ps4_menu_run() {
                                 kClearGpuLogs, kDriverInfo,
                                 kPlayers, kPadOrder, kPadType, kVibration, kMotion, kControllerInfo,
                                 kButtons, kSpread, kPin, kMulticore, kFastmem, kAccuracy, kAsync,
-                                kOverlay, kOverlayCorner, kProfiler};
+                                kOverlay, kOverlayCorner, kProfiler,
+                                kNetMode, kNetRoom, kNetNick, kNetPort, kNetSlots, kNetFind, kNetInfo};
         if (!game_scope) // the launcher's own setting, for all games
             ids.insert(ids.begin() + 20, {kLayout, kSort});
         if (game_scope)
@@ -1222,6 +1352,25 @@ void ps4_menu_run() {
             snprintf(players_value, sizeof(players_value), "Auto");
         else
             snprintf(players_value, sizeof(players_value), "%d", std::clamp(o.pad_players, 1, kMaxPlayers));
+        const std::vector<NetRoom> net_rooms = ListNetRooms();
+        const int nr = std::clamp(o.net_room, 0, int(net_rooms.size()) - 1);
+        const int nm = std::clamp(o.net_mode, 0, kNetModeCount - 1);
+        const int np = std::clamp(o.net_port, 0, kRoomPortCount - 1);
+        const int ns = std::clamp(o.net_slots, 0, kRoomSlotCount - 1);
+        const int nn = std::clamp(o.net_nick, 0, kNickCount - 1);
+        char room_value[96], port_value[16], slots_value[16], net_info[160];
+        snprintf(room_value, sizeof(room_value), "%s %s:%d", net_rooms[size_t(nr)].name.c_str(),
+                 net_rooms[size_t(nr)].address.c_str(), net_rooms[size_t(nr)].port);
+        snprintf(port_value, sizeof(port_value), "%d", kRoomPorts[np]);
+        snprintf(slots_value, sizeof(slots_value), "%d", kRoomSlots[ns]);
+        if (nm == 0)
+            snprintf(net_info, sizeof(net_info), "Single console (no room)");
+        else if (nm == 1)
+            snprintf(net_info, sizeof(net_info), "Host '%s-Room' on port %d, %d slots; others join this PS4's IP",
+                     kNicknames[nn], kRoomPorts[np], kRoomSlots[ns]);
+        else
+            snprintf(net_info, sizeof(net_info), "Join %s:%d as %s", net_rooms[size_t(nr)].address.c_str(),
+                     net_rooms[size_t(nr)].port, kNicknames[nn]);
         std::vector<Ps4LauncherSetting> settings;
         for (const int id : ids) {
             switch (id) {
@@ -1442,6 +1591,51 @@ void ps4_menu_run() {
                                     "into the folder nand/system/Contents/registered inside /data/switch-emu. Cross "
                                     "checks again."});
                 break;
+            case kNetMode:
+                settings.push_back({"Multiplayer", kNetModes[nm],
+                                    "Host room creates a room on this PS4 when the game starts: other consoles "
+                                    "(PS4 or PC Eden) join this PS4's IP on the port below, and the game's local "
+                                    "wireless feature sees them. Join room connects to one of the rooms in the "
+                                    "list below. Everyone must run the same game, the same room protocol and the "
+                                    "same port. Off plays alone."});
+                break;
+            case kNetRoom:
+                settings.push_back({"Room", room_value,
+                                    "The room to join (or whose port and password to use when hosting). Rooms "
+                                    "come from /data/switch-emu/rooms.txt - one 'name address port [password]' "
+                                    "per line, copy it over FTP - plus Localhost. Find rooms scans the local "
+                                    "network for PS4s hosting a room and adds their addresses to that file. "
+                                    "A PS4 hosting a room is reachable at the PS4's own IP."});
+                break;
+            case kNetNick:
+                settings.push_back({"Nickname", kNicknames[nn],
+                                    "Your name inside the room. Pick a different one on each console: two players "
+                                    "with the same nickname cannot join the same room."});
+                break;
+            case kNetPort:
+                settings.push_back({"Room port", port_value,
+                                    "UDP port used when hosting a room. Others must use the same port; 24872 is "
+                                    "Eden's default room port. When joining, the room's own port is used instead."});
+                break;
+            case kNetSlots:
+                settings.push_back({"Room size", slots_value,
+                                    "Maximum number of consoles in a room you host (the host counts as one). "
+                                    "Smaller rooms use less of the PS4's network and CPU time."});
+                break;
+            case kNetFind:
+                settings.push_back({"Find rooms", "Scan LAN",
+                                    "Broadcasts a short UDP probe on port 24873, adds any PS4 hosting a room "
+                                    "to /data/switch-emu/rooms.txt, and reports how many rooms it found. Rooms "
+                                    "hosted by a PC running Eden have no beacon: add a line "
+                                    "'LivingRoom 192.168.1.20 24872' over FTP to list those."});
+                break;
+            case kNetInfo:
+                settings.push_back({"Network info", net_info,
+                                    "What happens on the next start: the launcher writes these choices to "
+                                    "/data/switch-emu/multiplayer.txt and eden-cli hosts or joins the room before "
+                                    "the game loads. Connection attempts and errors are logged to "
+                                    "/data/switch-emu/logs/emulator.log."});
+                break;
             case kUseGlobal:
                 settings.push_back({"Use the settings for all games", game_has_opts ? "Reset" : "In use",
                                     "Removes this game's own settings; it then follows the settings for all "
@@ -1522,6 +1716,18 @@ void ps4_menu_run() {
                 break;
             case kAppVersion: case kPs4Firmware:
                 settings[j].group = "About";
+                settings[j].kind = kSettingText;
+                break;
+            case kNetMode: case kNetRoom: case kNetNick: case kNetPort: case kNetSlots:
+                settings[j].group = "Multiplayer";
+                settings[j].kind = kSettingChoice;
+                break;
+            case kNetFind:
+                settings[j].group = "Multiplayer";
+                settings[j].kind = kSettingAction;
+                break;
+            case kNetInfo:
+                settings[j].group = "Multiplayer";
                 settings[j].kind = kSettingText;
                 break;
             case kUseGlobal:
@@ -1803,6 +2009,41 @@ void ps4_menu_run() {
                         setup = CheckSetup();
                         ps4_launcher_toast(setup.Ready() ? "Keys and firmware found" : "Still missing - see the help text");
                     }
+                    break;
+                case kNetMode:
+                    o.net_mode = (pressed & kLeft) ? (nm + kNetModeCount - 1) % kNetModeCount
+                                                  : (nm + 1) % kNetModeCount;
+                    break;
+                case kNetRoom:
+                    o.net_room = (pressed & kLeft) ? (nr + int(net_rooms.size()) - 1) % int(net_rooms.size())
+                                                   : (nr + 1) % int(net_rooms.size());
+                    break;
+                case kNetNick:
+                    o.net_nick = (pressed & kLeft) ? (nn + kNickCount - 1) % kNickCount : (nn + 1) % kNickCount;
+                    break;
+                case kNetPort:
+                    o.net_port = (pressed & kLeft) ? (np + kRoomPortCount - 1) % kRoomPortCount
+                                                   : (np + 1) % kRoomPortCount;
+                    break;
+                case kNetSlots:
+                    o.net_slots = (pressed & kLeft) ? (ns + kRoomSlotCount - 1) % kRoomSlotCount
+                                                    : (ns + 1) % kRoomSlotCount;
+                    break;
+                case kNetFind:
+                    if (pressed & kCross) {
+                        const int added = FindLanRooms();
+                        const int total = int(ListNetRooms().size()) - 1;
+                        char msg[96];
+                        snprintf(msg, sizeof(msg), "%d room%s in the book (+%d from LAN scan)", total,
+                                 total == 1 ? "" : "s", added);
+                        ps4_launcher_toast(msg);
+                        if (o.net_room >= total + 1)
+                            o.net_room = 0;
+                    }
+                    break;
+                case kNetInfo:
+                    if (pressed & kCross)
+                        ps4_launcher_toast(net_info);
                     break;
                 case kUseGlobal:
                     if (pressed & kCross) {

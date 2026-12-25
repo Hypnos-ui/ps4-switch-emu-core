@@ -68,6 +68,13 @@
 #include <fstream>
 #include <sstream>
 #include <thread>
+#include <atomic>
+#ifdef __OPENORBIS__
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <netinet/in.h>
+#include <unistd.h>
+#endif
 #include "network/network.h"
 #include "sdl_config.h"
 #include "video_core/gpu.h"
@@ -163,6 +170,99 @@ static int g_ps4_pad_type = 0;
 static int g_ps4_vibration = 1;
 static int g_ps4_motion = 1;
 static int g_ps4_cross_is_a = 0;
+
+// Multiplayer (launcher: Settings > Multiplayer). The launcher writes
+// /data/switch-emu/multiplayer.txt, one "key=value" per line, and eden-cli reads it before the game
+// starts. mode=1 hosts a room inside this process (an ENet server on the chosen port) and joins it
+// as the first player; mode=2 joins an existing room at address:port. Both end up in
+// Network::RoomMember, which the LDN HLE service uses to emulate the Switch's local wireless link,
+// so games see other consoles as if they were in the same room.
+struct Ps4MultiplayerConfig {
+    int mode = 0; ///< 0: off, 1: host a room, 2: join a room
+    std::string nickname = "PS4-1";
+    std::string room = "PS4 Room";
+    std::string address = "127.0.0.1";
+    std::string password;
+    u16 port = Network::DefaultRoomPort;
+    u32 slots = 8;
+};
+static Ps4MultiplayerConfig g_ps4_net;
+
+static void PS4ReadMultiplayer() {
+    FILE* f = fopen("/data/switch-emu/multiplayer.txt", "r");
+    if (!f)
+        return;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        std::string s(line);
+        while (!s.empty() && (s.back() == '\n' || s.back() == '\r'))
+            s.pop_back();
+        const auto eq = s.find('=');
+        if (eq == std::string::npos)
+            continue;
+        const std::string key = s.substr(0, eq), value = s.substr(eq + 1);
+        const int n = atoi(value.c_str());
+        if (key == "mode")
+            g_ps4_net.mode = std::clamp(n, 0, 2);
+        else if (key == "port" && n > 0 && n < 65536)
+            g_ps4_net.port = u16(n);
+        else if (key == "slots")
+            g_ps4_net.slots = u32(std::clamp(n, 2, 32));
+        else if (key == "nickname")
+            g_ps4_net.nickname = value;
+        else if (key == "room")
+            g_ps4_net.room = value;
+        else if (key == "address")
+            g_ps4_net.address = value;
+        else if (key == "password")
+            g_ps4_net.password = value;
+    }
+    fclose(f);
+    LOG_INFO(Frontend, "Multiplayer config: mode {}, room '{}', address '{}', port {}, nickname '{}'",
+             g_ps4_net.mode, g_ps4_net.room, g_ps4_net.address, g_ps4_net.port, g_ps4_net.nickname);
+}
+
+// LAN discovery: a hosted room answers "EDENROOM?" UDP probes on port 24873 with its name and
+// room port, so another PS4's launcher (Settings > Multiplayer > Find rooms) can list it.
+static std::atomic<bool> g_ps4_beacon_stop{false};
+#ifdef __OPENORBIS__
+static void PS4StartRoomBeacon(const std::string& name, u16 port) {
+    std::thread([name, port] {
+        const int sock = socket(AF_INET, SOCK_DGRAM, 0);
+        if (sock < 0)
+            return;
+        int on = 1;
+        setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        addr.sin_port = htons(24873);
+        if (bind(sock, (const sockaddr*)&addr, sizeof(addr)) < 0) {
+            close(sock);
+            return;
+        }
+        timeval tv{0, 500000};
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        const std::string reply = "EDENROOM " + name + " " + std::to_string(port);
+        char buf[128];
+        while (!g_ps4_beacon_stop.load(std::memory_order_relaxed)) {
+            sockaddr_in from{};
+            socklen_t flen = sizeof(from);
+            const int n = recvfrom(sock, buf, sizeof(buf) - 1, 0, (sockaddr*)&from, &flen);
+            if (n <= 0)
+                continue;
+            buf[n] = 0;
+            if (std::string(buf).rfind("EDENROOM?", 0) != 0)
+                continue;
+            sendto(sock, reply.c_str(), reply.size(), 0, (const sockaddr*)&from, flen);
+            LOG_DEBUG(Network, "LAN discovery: answered a room probe");
+        }
+        close(sock);
+    }).detach();
+}
+#else
+static void PS4StartRoomBeacon(const std::string&, u16) {}
+#endif
 
 // Play time across sessions: /data/switch-emu/titles/<file>.play holds "<seconds> <sessions>" (the
 // launcher shows it). Added to every 30 s while a game runs - leaving through the launcher (a
@@ -744,6 +844,7 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
     Common::Log::Initialize();
     Common::Log::SetColorConsoleBackendEnabled(true);
     Common::Log::Start();
+    PS4ReadMultiplayer();
 
     int option_index = 0;
 #ifdef _WIN32
@@ -1048,6 +1149,11 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
     PS4_STAGE("Initializing the emulated Switch");
     state->system.Initialize();
     PS4_TRACE("main: system initialized");
+    // yuzu-cmd never did this (only the Qt and Android frontends did), so --multiplayer could never
+    // get a RoomMember. The LDN HLE service and the game's sockets both need the room handles.
+    if (!Network::Init()) {
+        LOG_ERROR(Network, "Could not initialize ENet - multiplayer will be unavailable");
+    }
 
     InputCommon::InputSubsystem input_subsystem{};
 
@@ -1223,6 +1329,33 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
             "{:04X}-{:04X}\nError Description: {}",
             loader_id, error_id, Loader::ResultStatus(error_id));
         return SDL_APP_FAILURE;
+    }
+
+    // Multiplayer from the launcher (Settings > Multiplayer), unless -m was given on the command
+    // line. Hosting runs the room server in this process, then joins it as the first player.
+    if (!use_multiplayer && g_ps4_net.mode != 0) {
+        use_multiplayer = true;
+        nickname = g_ps4_net.nickname;
+        password = g_ps4_net.password;
+        port = g_ps4_net.port;
+        address = g_ps4_net.mode == 1 ? "127.0.0.1" : g_ps4_net.address;
+    }
+    if (use_multiplayer && g_ps4_net.mode == 1) {
+        if (auto room = Network::GetRoom().lock()) {
+            if (room->Create(g_ps4_net.room, "PS4 Switch emulator room", "", g_ps4_net.port,
+                             g_ps4_net.password, g_ps4_net.slots)) {
+                LOG_INFO(Network, "Hosting room '{}' on port {} ({} slots); others join this PS4's IP",
+                         g_ps4_net.room, g_ps4_net.port, g_ps4_net.slots);
+                address = "127.0.0.1";
+                PS4StartRoomBeacon(g_ps4_net.room, g_ps4_net.port);
+            } else {
+                LOG_ERROR(Network, "Could not host room '{}' on port {}", g_ps4_net.room, g_ps4_net.port);
+                use_multiplayer = false;
+            }
+        } else {
+            LOG_ERROR(Network, "Could not access Room - hosting disabled");
+            use_multiplayer = false;
+        }
     }
 
     if (use_multiplayer) {
@@ -1819,6 +1952,8 @@ extern "C" void SDL_AppQuit(void *appstate, SDL_AppResult result) {
     state->system.DetachDebugger();
     void(state->system.Pause());
     state->system.ShutdownMainProcess();
+    g_ps4_beacon_stop.store(true, std::memory_order_relaxed);
+    Network::Shutdown();
     delete state;
 }
 
