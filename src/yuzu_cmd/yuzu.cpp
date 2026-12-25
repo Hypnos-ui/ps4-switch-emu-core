@@ -145,11 +145,24 @@ extern "C" void ps4_swapchain_show_loading(const char* progress); // vk_swapchai
 extern "C" void ps4_loading_cache(unsigned done, unsigned total);    // status_screen.cpp
 extern "C" void ps4_loading_starting_game();
 extern "C" void ps4_loading_failed(const char* detail); // status_screen.cpp
+extern "C" void ps4_loading_pad_warning(int unused, int total, int players); // status_screen.cpp
 extern "C" bool ps4_first_frame_shown();               // vk_swapchain.cpp
 static bool g_ps4_boot_stalled = false;                // the loading screen says so; Circle leaves
 extern "C" unsigned ps4_cpu_mhz();   // externals/ps4sup/stub.cpp
 extern "C" bool ps4_is_pro_mode();
 static u64 g_ps4_session_start = 0; // SDL ticks when the game started, for the Home menu's play time
+
+// Controller manager (launcher: Settings > Controllers). The launcher writes
+// /data/switch-emu/controllers.txt "<players> <order> <type> <vibration> <motion>" and
+// /data/switch-emu/cross-is-a; read before System::Initialize and used below when the SDL gamepads
+// are auto-mapped, so several pads can play at the same time (one per emulated player).
+// players 0 = "Auto": one emulated player per detected SDL pad (up to 8); 1..4 caps it.
+static int g_ps4_players = 0;
+static int g_ps4_pad_order = 0;
+static int g_ps4_pad_type = 0;
+static int g_ps4_vibration = 1;
+static int g_ps4_motion = 1;
+static int g_ps4_cross_is_a = 0;
 
 // Play time across sessions: /data/switch-emu/titles/<file>.play holds "<seconds> <sessions>" (the
 // launcher shows it). Added to every 30 s while a game runs - leaving through the launcher (a
@@ -916,6 +929,8 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
     }
 
 #ifdef __OPENORBIS__
+    int gpu_layout = 0, gpu_trace = 0;
+    char radv_flags[128] = "";
     // Test switches, applied before System::Initialize (changing multi-core afterwards makes Eden
     // re-create the whole emulated system): /data/switch-emu/cpu-unsafe (faster, less exact floating
     // point) and /data/switch-emu/singlecore (multi-core is the default).
@@ -950,11 +965,63 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
         Settings::values.resolution_setup.SetValue(stat("/data/switch-emu/res-050", &st) == 0   ? Settings::ResolutionSetup::Res1_2X
                                                    : stat("/data/switch-emu/res-075", &st) == 0 ? Settings::ResolutionSetup::Res3_4X
                                                                                           : Settings::ResolutionSetup::Res1X);
+        // Launcher: emulated Switch console region and language (Settings > System).
+        // /data/switch-emu/locale.txt "<region> <language>", indices of Settings::Region / Language.
+        if (FILE* f = fopen("/data/switch-emu/locale.txt", "r")) {
+            int region = 1, language = 1; // USA, English (US)
+            if (fscanf(f, "%d %d", &region, &language) == 2) {
+                Settings::values.region_index.SetValue(
+                    static_cast<Settings::Region>(std::clamp(region, 0, 6)));
+                Settings::values.language_index.SetValue(
+                    static_cast<Settings::Language>(std::clamp(language, 0, 19)));
+            }
+            fclose(f);
+        }
+        // GPU driver manager (launcher: Settings > GPU Driver): /data/switch-emu/gpu-driver.txt
+        // "<layout> <radv_debug flags or -> <trace>". Applied before Vulkan starts.
+        if (FILE* f = fopen("/data/switch-emu/gpu-driver.txt", "r")) {
+            if (fscanf(f, "%d %127s %d", &gpu_layout, radv_flags, &gpu_trace) >= 1) {
+                gpu_layout = std::clamp(gpu_layout, 0, 2);
+                if (FILE* pf = fopen("/data/switch-emu/gpu-pro.txt", "w")) {
+                    fprintf(pf, "%d\n", gpu_layout);
+                    fclose(pf);
+                }
+                const bool no_flags = radv_flags[0] == '\0' || (radv_flags[0] == '-' && radv_flags[1] == '\0');
+                if (no_flags)
+                    unsetenv("RADV_DEBUG");
+                else
+                    setenv("RADV_DEBUG", radv_flags, 1);
+                if (gpu_trace)
+                    setenv("RADV_PS4_TRACE", "1", 1);
+                else
+                    unsetenv("RADV_PS4_TRACE");
+            }
+            fclose(f);
+        }
+        // Controller manager (launcher: Settings > Controllers): /data/switch-emu/controllers.txt
+        // "<players> <order> <type> <vibration> <motion>". Vibration/motion are set before
+        // ApplySettings reloads the input devices; the rest is used by the pad mapping below.
+        if (FILE* f = fopen("/data/switch-emu/controllers.txt", "r")) {
+            if (fscanf(f, "%d %d %d %d %d", &g_ps4_players, &g_ps4_pad_order, &g_ps4_pad_type,
+                       &g_ps4_vibration, &g_ps4_motion) < 1)
+                g_ps4_players = 1;
+            fclose(f);
+        }
+        g_ps4_players = std::clamp(g_ps4_players, 0, 8);
+        g_ps4_pad_order = std::clamp(g_ps4_pad_order, 0, 1);
+        g_ps4_pad_type = std::clamp(g_ps4_pad_type, 0, 4);
+        Settings::values.vibration_enabled.SetValue(g_ps4_vibration != 0);
+        Settings::values.motion_enabled.SetValue(g_ps4_motion != 0);
+        // Button layout (Settings > Controls): Cross = A, else by position (Circle = A).
+        g_ps4_cross_is_a = stat("/data/switch-emu/cross-is-a", &st) == 0;
     }
-    PS4_TRACE("main: cpu accuracy {}, multi-core {}, fastmem enabled {}, console mode {}, resolution setup {}",
+    PS4_TRACE("main: cpu accuracy {}, multi-core {}, fastmem enabled {}, console mode {}, resolution setup {}, region {}, language {}, "
+              "gpu layout {}, radv_debug {}, gpu trace {}, players {}, pad order {}, pad type {}, vibration {}, motion {}, cross-is-a {}",
               int(Settings::values.cpu_accuracy.GetValue()), Settings::values.use_multi_core.GetValue(),
               Settings::IsFastmemEnabled(), int(Settings::values.use_docked_mode.GetValue()),
-              int(Settings::values.resolution_setup.GetValue()));
+              int(Settings::values.resolution_setup.GetValue()), int(Settings::values.region_index.GetValue()),
+              int(Settings::values.language_index.GetValue()), gpu_layout, radv_flags[0] ? radv_flags : "-", gpu_trace,
+              g_ps4_players, g_ps4_pad_order, g_ps4_pad_type, g_ps4_vibration, g_ps4_motion, g_ps4_cross_is_a);
 #endif
     PS4_TRACE("main: game path {}", filepath);
     // /data/switch-emu/io-test: read 1 MiB of the game file at several offsets through Eden's file
@@ -1173,7 +1240,8 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
     }
 
     {
-        auto emulated_controller = state->system.HIDCore().GetEmulatedController(Core::HID::NpadIdType::Player1);
+        auto& hid_core = state->system.HIDCore();
+        auto emulated_controller = hid_core.GetEmulatedController(Core::HID::NpadIdType::Player1);
         if (const char* script = getenv("EDEN_AUTOPRESS")) {
             StartAutopress(input_subsystem, emulated_controller, script);
             goto skip_controller_mapping;
@@ -1182,41 +1250,83 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
         for (const auto& e : input_devices) {
             LOG_INFO(Input, "FOUND=Device -> {} {}", e.Get("display", "Unknown"), e.Serialize());
         }
-        // First SDL gamepad (the DualShock 4 on the PS4); was a fixed input_devices[3], which is
-        // out of range without a controller (crash on a headless PC).
-        auto const it = std::find_if(input_devices.begin(), input_devices.end(),
-                                     [](const auto& e) { return e.Get("engine", "") == "sdl"; });
-        if (it == input_devices.end()) {
+        // Controller manager: map every SDL gamepad to a different emulated Switch controller
+        // (Player 1..8), so several pads play at once. Was a single find_if (first SDL pad ->
+        // Player1); a fixed input_devices[3] before that was out of range on a headless PC.
+        auto sdl_devices = input_devices;
+        sdl_devices.erase(std::remove_if(sdl_devices.begin(), sdl_devices.end(),
+                                         [](const auto& e) { return e.Get("engine", "") != "sdl"; }),
+                          sdl_devices.end());
+        if (sdl_devices.empty()) {
             LOG_WARNING(Input, "No SDL gamepad found; controller not auto-mapped");
             goto skip_controller_mapping;
         }
-        auto const& device = *it;
-        LOG_INFO(Input, "selected? {}", device.Serialize());
-        auto const button_mappings = input_subsystem.GetButtonMappingForDevice(device);
-        auto const analog_mappings = input_subsystem.GetAnalogMappingForDevice(device);
-        auto const motion_mappings = input_subsystem.GetMotionMappingForDevice(device);
-        for (const auto& pair : button_mappings)
-            emulated_controller->SetButtonParam(pair.first, pair.second);
-        for (const auto& pair : analog_mappings)
-            emulated_controller->SetStickParam(pair.first, pair.second);
-        for (const auto& pair : motion_mappings)
-            emulated_controller->SetMotionParam(pair.first, pair.second);
-
-        for (const auto& pair : button_mappings)
-            LOG_INFO(Input, "btn:{}:{}", pair.first, pair.second.Serialize());
-        for (const auto& pair : analog_mappings)
-            LOG_INFO(Input, "ang:{}:{}", pair.first, pair.second.Serialize());
-        for (const auto& pair : motion_mappings)
-            LOG_INFO(Input, "mot:{}:{}", pair.first, pair.second.Serialize());
-
-        emulated_controller->SaveCurrentConfig();
-        emulated_controller->ReloadFromSettings();
-
-        auto const mapped_devices = emulated_controller->GetMappedDevices();
-        LOG_INFO(Input, "AND SO, WHAT MAPPED DEVICES WE GOT?");
-        for (const auto& e : mapped_devices) {
-            LOG_INFO(Input, "Mapped=Device? -> {}", e.Get("display", "Unknown"));
+        if (g_ps4_pad_order != 0) // "Pad order: Reversed": the last pad connected becomes Player 1
+            std::reverse(sdl_devices.begin(), sdl_devices.end());
+        // "Players: Auto" (0) maps every pad that SDL reports; a fixed value caps the count.
+        const int count = g_ps4_players == 0
+                              ? static_cast<int>(sdl_devices.size())
+                              : std::min(g_ps4_players, static_cast<int>(sdl_devices.size()));
+        if (g_ps4_players > 0 && g_ps4_players < static_cast<int>(sdl_devices.size())) {
+            const int unused = static_cast<int>(sdl_devices.size()) - count;
+            LOG_WARNING(Input,
+                        "Controller manager: {} of {} SDL pad(s) left unused - Settings > Controllers > "
+                        "Players is {} (set it to Auto to map every pad)",
+                        unused, sdl_devices.size(), g_ps4_players);
+#ifdef __OPENORBIS__
+            // The log is only reachable over FTP; put the same fact on the loading screen.
+            ps4_loading_pad_warning(unused, static_cast<int>(sdl_devices.size()), g_ps4_players);
+#endif
         }
+        static const Core::HID::NpadStyleIndex kPadStyles[] = {
+            Core::HID::NpadStyleIndex::Fullkey,      // Pro Controller
+            Core::HID::NpadStyleIndex::JoyconDual,   // Dual Joy-Con
+            Core::HID::NpadStyleIndex::JoyconLeft,   // Left Joy-Con
+            Core::HID::NpadStyleIndex::JoyconRight,  // Right Joy-Con
+            Core::HID::NpadStyleIndex::Handheld,     // Handheld
+        };
+        const auto style = kPadStyles[std::clamp(g_ps4_pad_type, 0, 4)];
+        for (int player = 0; player < 8; ++player) {
+            auto* controller = hid_core.GetEmulatedControllerByIndex(static_cast<std::size_t>(player));
+            if (player >= count) {
+                // Don't leave a previous run's extra players connected in the saved config.
+                controller->Disconnect();
+                controller->SaveCurrentConfig();
+                continue;
+            }
+            const auto& device = sdl_devices[static_cast<std::size_t>(player)];
+            LOG_INFO(Input, "controller: player {} <- {}", player + 1, device.Serialize());
+            auto const button_mappings = input_subsystem.GetButtonMappingForDevice(device);
+            auto const analog_mappings = input_subsystem.GetAnalogMappingForDevice(device);
+            auto const motion_mappings = input_subsystem.GetMotionMappingForDevice(device);
+            controller->SetNpadStyleIndex(style);
+            for (const auto& pair : button_mappings) {
+                auto button = pair.first;
+                // Button layout "Cross = A": SDL's south face button (Cross) becomes Switch A
+                // instead of Switch B, so the two face buttons are swapped for every player.
+                if (g_ps4_cross_is_a) {
+                    if (button == Settings::NativeButton::A)
+                        button = Settings::NativeButton::B;
+                    else if (button == Settings::NativeButton::B)
+                        button = Settings::NativeButton::A;
+                }
+                controller->SetButtonParam(static_cast<std::size_t>(button), pair.second);
+            }
+            for (const auto& pair : analog_mappings)
+                controller->SetStickParam(static_cast<std::size_t>(pair.first), pair.second);
+            for (const auto& pair : motion_mappings)
+                controller->SetMotionParam(static_cast<std::size_t>(pair.first), pair.second);
+            controller->Connect();
+            controller->SaveCurrentConfig(); // also persists connected and controller_type
+            controller->ReloadFromSettings(); // creates the input devices from the saved params
+
+            for (const auto& e : controller->GetMappedDevices())
+                LOG_INFO(Input, "Mapped=Device? -> {}", e.Get("display", "Unknown"));
+        }
+        const std::string players_desc = g_ps4_players == 0 ? "Auto" : std::to_string(g_ps4_players);
+        LOG_INFO(Input, "controller manager: {} of {} SDL pad(s) connected as player 1..{} (players {}, "
+                 "style {}, order {})",
+                 count, sdl_devices.size(), count, players_desc, static_cast<int>(style), g_ps4_pad_order);
     }
 skip_controller_mapping:
 

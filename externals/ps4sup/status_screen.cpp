@@ -1331,6 +1331,10 @@ struct LoadingState {
     char failed_detail[200] = "";
 } g_load;
 
+// Set by ps4_loading_pad_warning (yuzu_cmd's controller manager), shown by DrawLoading in place of
+// the tip: the log warning alone is invisible on the PS4. '\\n' separates lines.
+char g_pad_notice[256] = "";
+
 void DrawSpinner(int cx, int cy, double t); // below
 
 // A red disc with a cross (a step that failed).
@@ -1447,6 +1451,26 @@ void DrawLoading(const char* /*progress*/) {
             std::snprintf(detail, sizeof(detail), "The game is loading its data");
         DrawText(tx + 50, y - 16, detail, kDim, right);
         y += 30;
+    }
+
+    // A controller warning takes the place of the tip: the log line is invisible on the PS4, and
+    // this is the only screen with text between the launcher and the game's first frame.
+    if (g_pad_notice[0]) {
+        constexpr int ny = 860, nh = 150;
+        RoundRect(tx, ny, right - tx, nh, 16, Rgb(92, 44, 26), 225);
+        RoundRect(tx, ny, 8, nh, 4, Rgb(255, 178, 92));
+        DrawText(kBold, tx + 28, ny + 10, "Controller warning", Rgb(255, 205, 140), right - 20);
+        int ly = ny + 10 + kBoldFontHeight + 4;
+        for (const char* line = g_pad_notice; line && *line;) {
+            const char* end = std::strchr(line, '\n');
+            const size_t n = size_t((end ? end : line + std::strlen(line)) - line);
+            char text[200];
+            std::snprintf(text, std::min(sizeof(text), n + 1), "%.*s", int(n), line);
+            DrawText(tx + 28, ly, text, kWhite, right - 20);
+            ly += kStatusFontHeight + 2;
+            line = end ? end + 1 : nullptr;
+        }
+        return;
     }
 
     // A tip, changing every 7 seconds, fading between them.
@@ -2299,6 +2323,7 @@ void ps4_launcher_set_loading(const char* title, const uint32_t* icon) {
     g_load.stage = 0;
     g_load.cache_done = g_load.cache_total = 0;
     g_load.shown = g_load.stage_time = NAN;
+    g_pad_notice[0] = 0; // set again by the controller manager if this run has unused pads
 }
 
 void ps4_loading_cache(unsigned done, unsigned total) {
@@ -2313,6 +2338,15 @@ void ps4_loading_cache(unsigned done, unsigned total) {
 void ps4_loading_failed(const char* detail) {
     std::snprintf(g_load.failed_detail, sizeof(g_load.failed_detail), "%s", detail ? detail : ""); // keeps '\n's
     g_load.failed = true;
+}
+
+// yuzu_cmd's controller manager found more SDL pads than the configured player count allows.
+// Put it on the loading screen so the user sees it without having to read emulator.log over FTP.
+void ps4_loading_pad_warning(int unused, int total, int players) {
+    std::snprintf(g_pad_notice, sizeof(g_pad_notice),
+                  "%d pads detected, only %d mapped (Players = %d, not Auto).\n"
+                  "Settings > Controllers > Players: Auto, then restart the game",
+                  total, total - unused, players);
 }
 
 void ps4_loading_starting_game() {

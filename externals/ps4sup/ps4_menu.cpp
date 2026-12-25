@@ -481,6 +481,137 @@ void SetFile(const char* name, bool present) {
     }
 }
 
+// GPU driver manager: Mesa RADV is built into eden-cli, so a "driver" here is a saved
+// configuration of the PS4 GPU layout and RADV's runtime flags. Built-in presets plus user
+// .drv files in /data/switch-emu/drivers/ ("name=", "layout=", "debug=", "trace="). The launcher
+// writes /data/switch-emu/gpu-driver.txt, which eden-cli applies before Vulkan starts.
+constexpr const char* kDriversDir = "/data/switch-emu/drivers/";
+constexpr const char* kDriverSwitch = "/data/switch-emu/gpu-driver.txt";
+constexpr int kBuiltinDrivers = 4;
+constexpr int kMaxCustomDrivers = 32;
+constexpr int kDebugCustom = 8;
+constexpr int kDebugModeCount = 9; // 8 presets + a custom debug string from a .drv file
+
+struct DriverProfile {
+    std::string name, file, custom_debug;
+    int layout = 0;
+    int radv_mode = 0;
+    bool trace = false;
+    bool builtin = false;
+};
+
+static const char* const kGpuLayouts[] = {"Base PS4 (2 SE, 18 CU)", "Pro 36 CU", "Pro 4 SE + raster"};
+static const char* const kDebugNames[] = {"Default", "Hang detect", "Sync shaders", "Hang + sync", "Compatibility",
+                                          "No IB chaining", "No HIZ", "Verbose", "Custom (.drv)"};
+static const char* const kDebugFlags[] = {"", "hang", "syncshaders", "hang,syncshaders", "noibchaining,syncshaders",
+                                          "noibchaining", "nohiz", "info,startup"};
+
+const char* DebugFlags(int mode, const std::string& custom) {
+    if (mode >= 0 && mode < kDebugCustom)
+        return kDebugFlags[mode];
+    return custom.c_str();
+}
+
+int DebugModeForFlags(const std::string& flags) {
+    for (int i = 0; i < kDebugCustom; i++)
+        if (flags == kDebugFlags[i])
+            return i;
+    return kDebugCustom;
+}
+
+std::string TrimEnd(const std::string& s) {
+    size_t end = s.size();
+    while (end > 0 && (s[end - 1] == '\n' || s[end - 1] == '\r' || s[end - 1] == ' '))
+        end--;
+    return s.substr(0, end);
+}
+
+bool SafeDriverName(const std::string& name) {
+    if (name.empty() || name.size() > 48)
+        return false;
+    for (char c : name)
+        if (!isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '-' && c != ' ')
+            return false;
+    return true;
+}
+
+std::string DriverValue(const std::string& line) {
+    const size_t eq = line.find('=');
+    return eq == std::string::npos ? "" : TrimEnd(line.substr(eq + 1));
+}
+
+std::vector<DriverProfile> ListDrivers() {
+    std::vector<DriverProfile> out = {
+        {"Default", "", "", 0, 0, false, true},
+        {"Compatibility", "", "", 0, 4, false, true},
+        {"Pro 4 SE", "", "", 2, 0, false, true},
+        {"Debug", "", "", 0, 3, true, true},
+    };
+    std::vector<std::string> files;
+    if (DIR* d = opendir(kDriversDir)) {
+        while (dirent* e = readdir(d)) {
+            const std::string name = e->d_name;
+            if (name.size() > 4 && name.substr(name.size() - 4) == ".drv")
+                files.push_back(name);
+        }
+        closedir(d);
+    }
+    std::sort(files.begin(), files.end());
+    for (const std::string& file : files) {
+        if (int(out.size()) - kBuiltinDrivers >= kMaxCustomDrivers)
+            break;
+        DriverProfile p;
+        p.file = file;
+        p.name = file.substr(0, file.size() - 4);
+        if (FILE* f = fopen((std::string(kDriversDir) + file).c_str(), "r")) {
+            char line[256];
+            while (fgets(line, sizeof(line), f)) {
+                const std::string s = line;
+                if (!s.compare(0, 5, "name=")) {
+                    const std::string v = TrimEnd(s.substr(5));
+                    if (SafeDriverName(v))
+                        p.name = v;
+                } else if (!s.compare(0, 7, "layout=")) {
+                    p.layout = std::clamp(atoi(s.c_str() + 7), 0, 2);
+                } else if (!s.compare(0, 6, "debug=")) {
+                    const std::string v = DriverValue(s);
+                    p.custom_debug = v.size() <= 95 ? v : v.substr(0, 95);
+                    p.radv_mode = DebugModeForFlags(p.custom_debug);
+                } else if (!s.compare(0, 6, "trace=")) {
+                    p.trace = atoi(s.c_str() + 6) != 0;
+                }
+            }
+            fclose(f);
+        }
+        out.push_back(p);
+    }
+    return out;
+}
+
+bool SaveDriverFile(const std::string& name, int layout, const char* debug, bool trace) {
+    if (!SafeDriverName(name))
+        return false;
+    mkdir(kDriversDir, 0777);
+    if (FILE* f = fopen((std::string(kDriversDir) + name + ".drv").c_str(), "w")) {
+        fprintf(f, "name=%s\nlayout=%d\ndebug=%s\ntrace=%d\n", name.c_str(), std::clamp(layout, 0, 2),
+                debug ? debug : "", trace ? 1 : 0);
+        fclose(f);
+        return true;
+    }
+    return false;
+}
+
+int ClearGpuLogs() {
+    int count = 0;
+    for (const char* name : {"radv-ps4.log", "radv-ps4.prev.log", "gpu-fault.txt", "gpu-hang.txt"}) {
+        char path[160];
+        snprintf(path, sizeof(path), "/data/switch-emu/logs/%s", name);
+        if (remove(path) == 0)
+            count++;
+    }
+    return count;
+}
+
 struct Options {
     bool multicore, fastmem, cpu_unsafe, graphics;
     bool profile = false; ///< sampling profiler (externals/ps4sup/sampler.cpp)
@@ -493,6 +624,18 @@ struct Options {
     int overlay = 0;        ///< performance overlay: Ps4OverlayMode
     int overlay_corner = 1; ///< Ps4OverlayCorner (top right)
     bool pin_threads = false; ///< busiest threads each on a PS4 core of their own (common/thread.cpp)
+    int region = 1;    ///< emulated Switch console region (Settings::Region)
+    int language = 1;  ///< emulated Switch system language (Settings::Language)
+    int driver = 0;    ///< GPU driver profile: 0..3 built-in, >=4 custom .drv
+    int gpu_layout = 0; ///< PS4 GPU layout: 0 Base PS4, 1 Pro 36 CU, 2 Pro 4 SE + raster
+    int radv_mode = 0;  ///< RADV_DEBUG preset (kDebugModeCount: custom string from the .drv)
+    bool gpu_trace = false; ///< RADV_PS4_TRACE flight recorder
+    // Controller manager (Settings > Controllers): eden-cli maps one SDL gamepad per player.
+    int pad_players = 0;  ///< how many controllers can play at once (0=auto/all pads, 1..kMaxPlayers)
+    int pad_order = 0;    ///< which physical pad is Player 1: 0 by connection order, 1 reversed
+    int pad_type = 0;     ///< emulated controller type (kPadTypes / NpadStyleIndex)
+    bool vibration = true; ///< controller rumble
+    bool motion = true;    ///< gyro/accelerometer input
 };
 
 // /data/switch-emu/launcher.txt: the games tab's layout (Ps4LauncherLayout) and order, for all games.
@@ -539,12 +682,67 @@ int ReadOverlay(int field) {
     return field == 0 ? std::clamp(mode, 0, 2) : std::clamp(corner, 0, 3);
 }
 
+// Settings::Region and Settings::Language indices (the UI lists are in the same order).
+constexpr int kRegionCount = 7;
+constexpr int kLanguageCount = 20;
+// /data/switch-emu/locale.txt: "<region> <language>" for the emulated console's region and language.
+int ReadLocale(int field) {
+    int region = 1, language = 1; // USA, English (US)
+    if (FILE* f = fopen("/data/switch-emu/locale.txt", "r")) {
+        if (fscanf(f, "%d %d", &region, &language) != 2)
+            region = 1, language = 1;
+        fclose(f);
+    }
+    return field == 0 ? std::clamp(region, 0, kRegionCount - 1)
+                      : std::clamp(language, 0, kLanguageCount - 1);
+}
+
+// /data/switch-emu/gpu-driver.txt: "<layout> <radv_debug flags or -> <trace>" for eden-cli.
+int ReadGpuDriver(int field) {
+    int layout = 0, trace = 0;
+    std::string flags;
+    if (FILE* f = fopen(kDriverSwitch, "r")) {
+        char buf[128] = "";
+        if (fscanf(f, "%d %127s %d", &layout, buf, &trace) >= 1)
+            flags = buf[0] == '-' ? "" : buf;
+        fclose(f);
+    }
+    if (field == 0)
+        return std::clamp(layout, 0, 2);
+    if (field == 1)
+        return DebugModeForFlags(flags);
+    return trace != 0;
+}
+
+// Controller manager: same order as Settings::ControllerType / NpadStyleIndex (the UI list is in
+// this order), and the number of physical pads eden-cli is allowed to connect at once.
+constexpr int kMaxPlayers = 4;
+constexpr int kPadTypeCount = 5;
+static const char* const kPadTypes[] = {"Pro Controller", "Dual Joy-Con", "Left Joy-Con", "Right Joy-Con",
+                                        "Handheld"};
+// /data/switch-emu/controllers.txt: "<players> <order> <type> <vibration> <motion>" for eden-cli.
+constexpr const char* kControllersSwitch = "/data/switch-emu/controllers.txt";
+int ReadControllers(int field) {
+    int v[5] = {0, 0, 0, 1, 1}; // auto (all pads), connection order, Pro Controller, rumble and motion on
+    if (FILE* f = fopen(kControllersSwitch, "r")) {
+        if (fscanf(f, "%d %d %d %d %d", &v[0], &v[1], &v[2], &v[3], &v[4]) < 1)
+            v[0] = 0;
+        fclose(f);
+    }
+    v[0] = std::clamp(v[0], 0, kMaxPlayers);
+    v[1] = std::clamp(v[1], 0, 1);
+    v[2] = std::clamp(v[2], 0, kPadTypeCount - 1);
+    return v[field];
+}
+
 Options ReadOptions() {
     return {!FileExists("singlecore"), !FileExists("no-fastmem"), FileExists("cpu-unsafe"),
             !FileExists("null-renderer"), FileExists("profile"), FileExists("async-shaders"),
             FileExists("handheld"), FileExists("res-050") ? 2 : FileExists("res-075") ? 1 : 0,
             FileExists("gpu-high"), FileExists("cross-is-a"), FileExists("spread-threads"), ReadOverlay(0),
-            ReadOverlay(1), FileExists("pin-threads")};
+            ReadOverlay(1), FileExists("pin-threads"), ReadLocale(0), ReadLocale(1), 0, ReadGpuDriver(0),
+            ReadGpuDriver(1), ReadGpuDriver(2) != 0, ReadControllers(0), ReadControllers(1),
+            ReadControllers(2), ReadControllers(3) != 0, ReadControllers(4) != 0};
 }
 
 void WriteOptions(const Options& o) {
@@ -563,6 +761,22 @@ void WriteOptions(const Options& o) {
     SetFile("pin-threads", o.pin_threads);
     if (FILE* f = fopen("/data/switch-emu/overlay.txt", "w")) {
         fprintf(f, "%d %d\n", o.overlay, o.overlay_corner);
+        fclose(f);
+    }
+    if (FILE* f = fopen("/data/switch-emu/locale.txt", "w")) {
+        fprintf(f, "%d %d\n", o.region, o.language);
+        fclose(f);
+    }
+    const std::vector<DriverProfile> drivers = ListDrivers();
+    const int d = std::clamp(o.driver, 0, std::max(0, int(drivers.size()) - 1));
+    const char* flags = DebugFlags(o.radv_mode, drivers.empty() ? "" : drivers[size_t(d)].custom_debug);
+    if (FILE* f = fopen(kDriverSwitch, "w")) {
+        fprintf(f, "%d %s %d\n", std::clamp(o.gpu_layout, 0, 2), flags[0] ? flags : "-", o.gpu_trace ? 1 : 0);
+        fclose(f);
+    }
+    if (FILE* f = fopen(kControllersSwitch, "w")) {
+        fprintf(f, "%d %d %d %d %d\n", std::clamp(o.pad_players, 0, kMaxPlayers), std::clamp(o.pad_order, 0, 1),
+                std::clamp(o.pad_type, 0, kPadTypeCount - 1), o.vibration ? 1 : 0, o.motion ? 1 : 0);
         fclose(f);
     }
 }
@@ -594,6 +808,17 @@ bool LoadOptionsFile(const std::string& path, Options& o) {
         else if (k == "pin_threads") o.pin_threads = value;
         else if (k == "overlay") o.overlay = std::clamp(value, 0, 2);
         else if (k == "overlay_corner") o.overlay_corner = std::clamp(value, 0, 3);
+        else if (k == "region") o.region = std::clamp(value, 0, kRegionCount - 1);
+        else if (k == "language") o.language = std::clamp(value, 0, kLanguageCount - 1);
+        else if (k == "driver") o.driver = std::clamp(value, 0, kBuiltinDrivers + kMaxCustomDrivers - 1);
+        else if (k == "gpu_layout") o.gpu_layout = std::clamp(value, 0, 2);
+        else if (k == "radv_mode") o.radv_mode = std::clamp(value, 0, kDebugModeCount - 1);
+        else if (k == "gpu_trace") o.gpu_trace = value != 0;
+        else if (k == "pad_players") o.pad_players = std::clamp(value, 0, kMaxPlayers);
+        else if (k == "pad_order") o.pad_order = std::clamp(value, 0, 1);
+        else if (k == "pad_type") o.pad_type = std::clamp(value, 0, kPadTypeCount - 1);
+        else if (k == "vibration") o.vibration = value != 0;
+        else if (k == "motion") o.motion = value != 0;
     }
     fclose(f);
     return true;
@@ -603,9 +828,12 @@ void SaveOptionsFile(const std::string& path, const Options& o) {
     if (FILE* f = fopen(path.c_str(), "w")) {
         fprintf(f, "multicore=%d\nfastmem=%d\ncpu_unsafe=%d\ngraphics=%d\nprofile=%d\nasync_shaders=%d\nhandheld=%d\n"
                    "resolution=%d\ngpu_high=%d\ncross_is_a=%d\nspread_threads=%d\noverlay=%d\noverlay_corner=%d\n"
-                   "pin_threads=%d\n",
+                   "pin_threads=%d\nregion=%d\nlanguage=%d\ndriver=%d\ngpu_layout=%d\nradv_mode=%d\ngpu_trace=%d\n"
+                   "pad_players=%d\npad_order=%d\npad_type=%d\nvibration=%d\nmotion=%d\n",
                 o.multicore, o.fastmem, o.cpu_unsafe, o.graphics, o.profile, o.async_shaders, o.handheld, o.resolution,
-                o.gpu_high, o.cross_is_a, o.spread_threads, o.overlay, o.overlay_corner, o.pin_threads);
+                o.gpu_high, o.cross_is_a, o.spread_threads, o.overlay, o.overlay_corner, o.pin_threads, o.region,
+                o.language, o.driver, o.gpu_layout, o.radv_mode, o.gpu_trace, o.pad_players, o.pad_order,
+                o.pad_type, o.vibration, o.motion);
         fclose(f);
     }
 }
@@ -920,8 +1148,11 @@ void ps4_menu_run() {
                                            : "Keys missing - see Settings > Setup");
     ps4_launcher_show(true);
 
-    enum Row { kGraphics, kMode, kResolution, kGpuAccuracy, kButtons, kSpread, kPin, kMulticore, kFastmem, kAccuracy, kAsync, kProfiler, kBenchmarks, kInstall,
-               kBackup, kUseGlobal, kOverlay, kOverlayCorner, kKeys, kFirmware, kLayout, kSort, kAppVersion, kPs4Firmware };
+    enum Row { kRegion, kLanguage, kGraphics, kMode, kResolution, kGpuAccuracy, kGpuDriver, kGpuLayout, kRadvDebug,
+               kGpuTrace, kSaveDriver, kDeleteDriver, kClearGpuLogs, kDriverInfo, kPlayers, kPadOrder, kPadType,
+               kVibration, kMotion, kControllerInfo, kButtons, kSpread, kPin, kMulticore, kFastmem, kAccuracy,
+               kAsync, kProfiler, kBenchmarks, kInstall, kBackup, kUseGlobal, kOverlay, kOverlayCorner, kKeys,
+               kFirmware, kLayout, kSort, kAppVersion, kPs4Firmware };
     const std::string app_version = AppVersion(), ps4_firmware = Ps4Firmware();
     int& layout = prefs.layout;
     int shortcut = -1; // row layout: the selected shortcut below the games (-1: a game)
@@ -929,6 +1160,12 @@ void ps4_menu_run() {
     static const char* const kCorners[] = {"Top left", "Top right", "Bottom left", "Bottom right"};
     std::string backup_value = "Back up now";
     static const char* const kResolutions[] = {"1x (native)", "0.75x", "0.5x"};
+    // Same order as Settings::Region and Settings::Language / Set::available_language_codes.
+    static const char* const kRegions[] = {"Japan", "USA", "Europe", "Australia", "China", "Korea", "Taiwan, China"};
+    static const char* const kLanguages[] = {
+        "Japanese", "English (US)", "French", "German", "Italian", "Spanish", "Chinese (CN)", "Korean", "Dutch",
+        "Portuguese", "Russian", "Chinese (TW)", "English (UK)", "French (Canada)", "Spanish (Latin America)",
+        "Chinese (Simplified)", "Chinese (Traditional)", "Portuguese (Brazil)", "Polish", "Thai"};
     int tab = games.empty() ? kLauncherSettings : kLauncherGames, row = 0;
     bool start_game = false, start_suite = false, start_install = false;
     bool game_scope = false; // Settings tab: the selected game's own settings
@@ -949,10 +1186,14 @@ void ps4_menu_run() {
         if (games.empty())
             game_scope = false;
         Options& o = game_scope ? game_opts : global;
-        std::vector<int> ids = {kGraphics, kMode, kResolution, kGpuAccuracy, kButtons, kSpread, kPin, kMulticore, kFastmem,
-                                kAccuracy, kAsync, kOverlay, kOverlayCorner, kProfiler};
+        std::vector<int> ids = {kRegion, kLanguage, kGraphics, kMode, kResolution, kGpuAccuracy,
+                                kGpuDriver, kGpuLayout, kRadvDebug, kGpuTrace, kSaveDriver, kDeleteDriver,
+                                kClearGpuLogs, kDriverInfo,
+                                kPlayers, kPadOrder, kPadType, kVibration, kMotion, kControllerInfo,
+                                kButtons, kSpread, kPin, kMulticore, kFastmem, kAccuracy, kAsync,
+                                kOverlay, kOverlayCorner, kProfiler};
         if (!game_scope) // the launcher's own setting, for all games
-            ids.insert(ids.begin() + 4, {kLayout, kSort});
+            ids.insert(ids.begin() + 20, {kLayout, kSort});
         if (game_scope)
             ids.push_back(kUseGlobal);
         else
@@ -969,9 +1210,33 @@ void ps4_menu_run() {
             snprintf(firmware_value, sizeof(firmware_value), "Missing");
         if (row >= int(ids.size()))
             row = int(ids.size()) - 1;
+        const std::vector<DriverProfile> drivers = ListDrivers();
+        const int driver_idx = std::clamp(o.driver, 0, std::max(0, int(drivers.size()) - 1));
+        const DriverProfile& active_drv = drivers[size_t(driver_idx)];
+        const bool driver_modified = active_drv.layout != o.gpu_layout || active_drv.radv_mode != o.radv_mode ||
+                                     active_drv.trace != o.gpu_trace;
+        char driver_value[96];
+        snprintf(driver_value, sizeof(driver_value), "%s%s", active_drv.name.c_str(), driver_modified ? " *" : "");
+        char players_value[16];
+        if (o.pad_players == 0)
+            snprintf(players_value, sizeof(players_value), "Auto");
+        else
+            snprintf(players_value, sizeof(players_value), "%d", std::clamp(o.pad_players, 1, kMaxPlayers));
         std::vector<Ps4LauncherSetting> settings;
         for (const int id : ids) {
             switch (id) {
+            case kRegion:
+                settings.push_back({"Region", kRegions[o.region],
+                                    "The emulated Switch console's region, as reported to games by the system "
+                                    "settings services (set:sys / set:reg). Some games use it to pick their "
+                                    "region-specific content or enforce region checks."});
+                break;
+            case kLanguage:
+                settings.push_back({"Language", kLanguages[o.language],
+                                    "The emulated Switch system language. Games use it to choose their in-game "
+                                    "text and voice track, and the firmware keyboard layout follows it. Can be "
+                                    "set differently from the region, though some games reject invalid pairs."});
+                break;
             case kGraphics:
                 settings.push_back({"Graphics", o.graphics ? "Vulkan" : "Off",
                                     "Vulkan draws the game on the PS4's GPU. Off runs without graphics and shows "
@@ -991,6 +1256,89 @@ void ps4_menu_run() {
                 settings.push_back({"GPU accuracy", o.gpu_high ? "High" : "Low",
                                     "Low skips some exact GPU synchronisation for speed (what Eden uses on "
                                     "phones). Try High if a game shows missing or flickering graphics."});
+                break;
+            case kGpuDriver:
+                settings.push_back({"GPU driver", driver_value,
+                                    "Chooses a GPU driver profile: four built-in presets plus any .drv files "
+                                    "in /data/switch-emu/drivers/. A .drv is a text file with name=, layout=, "
+                                    "debug= (RADV_DEBUG flags) and trace=. A * means you changed the settings "
+                                    "below from the selected profile."});
+                break;
+            case kGpuLayout:
+                settings.push_back({"GPU layout", kGpuLayouts[std::clamp(o.gpu_layout, 0, 2)],
+                                    "GPU layout reported to Mesa RADV: Base PS4 (2 shader engines, 18 CUs), "
+                                    "Pro 36 CU (4 SEs, 36 CUs) or Pro 4 SE + raster (also Pro raster setup). "
+                                    "Only applies on a PS4 Pro in enhanced mode; lower it if the GPU hangs."});
+                break;
+            case kRadvDebug:
+                settings.push_back({"RADV debug", kDebugNames[std::clamp(o.radv_mode, 0, kDebugModeCount - 1)],
+                                    "RADV_DEBUG flags passed to the Mesa Vulkan driver at startup. Hang detect "
+                                    "writes gpu-hang.txt when a submission stalls; Compatibility and No HIZ "
+                                    "work around driver issues at a small speed cost. Custom uses the debug= "
+                                    "line of the selected .drv file."});
+                break;
+            case kGpuTrace:
+                settings.push_back({"GPU trace", o.gpu_trace ? "On" : "Off",
+                                    "Enables RADV_PS4_TRACE, the GPU driver's flight recorder in "
+                                    "/data/switch-emu/logs/flight/. Useful for diagnosing GPU hangs, but "
+                                    "noticeably slower."});
+                break;
+            case kSaveDriver:
+                settings.push_back({"Save as new driver", "Save",
+                                    "Saves the current GPU layout, RADV debug flags and trace setting as a "
+                                    "new custom driver in /data/switch-emu/drivers/custom-N.drv and selects "
+                                    "it. You can also copy your own .drv files there over FTP."});
+                break;
+            case kDeleteDriver:
+                settings.push_back({"Delete custom driver", active_drv.builtin ? "-" : "Delete",
+                                    "Deletes the selected custom .drv file from /data/switch-emu/drivers/. "
+                                    "Built-in presets cannot be deleted."});
+                break;
+            case kClearGpuLogs:
+                settings.push_back({"Clear GPU logs", "Clear",
+                                    "Deletes radv-ps4.log, radv-ps4.prev.log, gpu-fault.txt and gpu-hang.txt "
+                                    "in /data/switch-emu/logs/."});
+                break;
+            case kDriverInfo:
+                settings.push_back({"Driver info", "Mesa 26.0.8 RADV",
+                                    "Mesa 26.0.8 RADV on GNM (built into the app), patched for the PS4 GPU. "
+                                    "The active profile's flags are applied to the driver when a game starts."});
+                break;
+            case kPlayers:
+                settings.push_back({"Players", players_value,
+                                    "How many controllers play at once. Auto uses every connected pad, one Switch "
+                                    "player each (Player 1, 2, ...); set 1-4 to cap it. Connect pads before "
+                                    "starting: the mapping runs once at startup. Extra pads left unused show a "
+                                    "warning on the loading screen. A game's own settings (Square) override these, "
+                                    "including Players."});
+                break;
+            case kPadOrder:
+                settings.push_back({"Pad order", o.pad_order ? "Reversed" : "Connection order",
+                                    "Which physical pad becomes Player 1. Connection order uses the pads in the "
+                                    "order the PS4 reports them; Reversed swaps them, so the last pad connected "
+                                    "is Player 1. Useful when the console assigns the wrong pad to player one."});
+                break;
+            case kPadType:
+                settings.push_back({"Controller type", kPadTypes[std::clamp(o.pad_type, 0, kPadTypeCount - 1)],
+                                    "What the game sees each player holding. Pro Controller suits a DualShock 4 "
+                                    "best; Dual Joy-Con or a single Joy-Con suits games that ask for them, and "
+                                    "Handheld makes the game think the console is undocked."});
+                break;
+            case kVibration:
+                settings.push_back({"Vibration", o.vibration ? "On" : "Off",
+                                    "Rumble sent back to the connected pads. Turn off if a pad buzzes "
+                                    "constantly or to save its battery."});
+                break;
+            case kMotion:
+                settings.push_back({"Motion controls", o.motion ? "On" : "Off",
+                                    "Gyro and accelerometer input, for games with aiming or tilt controls. "
+                                    "A DualShock 4's motion works here; turn off if a game drifts."});
+                break;
+            case kControllerInfo:
+                settings.push_back({"Controller info", "SDL gamepads (up to 4)",
+                                    "Eden reads the pads through SDL and auto-maps each one to a player when "
+                                    "the game starts. Buttons, sticks, motion and rumble are taken from each "
+                                    "pad separately; Button layout below still applies to all of them."});
                 break;
             case kButtons:
                 settings.push_back({"Button layout", o.cross_is_a ? "Cross = A" : "Switch positions",
@@ -1104,9 +1452,41 @@ void ps4_menu_run() {
         // Sections and how each value is drawn.
         for (size_t j = 0; j < ids.size(); j++) {
             switch (ids[j]) {
+            case kRegion: case kLanguage:
+                settings[j].group = "System";
+                settings[j].kind = kSettingChoice;
+                break;
             case kGraphics: case kMode: case kResolution: case kGpuAccuracy:
                 settings[j].group = "Display";
                 settings[j].kind = kSettingChoice;
+                break;
+            case kGpuDriver: case kGpuLayout: case kRadvDebug:
+                settings[j].group = "GPU Driver";
+                settings[j].kind = kSettingChoice;
+                break;
+            case kGpuTrace:
+                settings[j].group = "GPU Driver";
+                settings[j].kind = kSettingToggle;
+                break;
+            case kSaveDriver: case kDeleteDriver: case kClearGpuLogs:
+                settings[j].group = "GPU Driver";
+                settings[j].kind = kSettingAction;
+                break;
+            case kDriverInfo:
+                settings[j].group = "GPU Driver";
+                settings[j].kind = kSettingText;
+                break;
+            case kPlayers: case kPadOrder: case kPadType:
+                settings[j].group = "Controllers";
+                settings[j].kind = kSettingChoice;
+                break;
+            case kVibration: case kMotion:
+                settings[j].group = "Controllers";
+                settings[j].kind = kSettingToggle;
+                break;
+            case kControllerInfo:
+                settings[j].group = "Controllers";
+                settings[j].kind = kSettingText;
                 break;
             case kLayout: case kSort:
                 settings[j].group = "Launcher";
@@ -1279,6 +1659,14 @@ void ps4_menu_run() {
                     game_opts_for = -1;
                     break;
                 }
+                case kRegion:
+                    o.region = (pressed & kLeft) ? (o.region + kRegionCount - 1) % kRegionCount
+                                                : (o.region + 1) % kRegionCount;
+                    break;
+                case kLanguage:
+                    o.language = (pressed & kLeft) ? (o.language + kLanguageCount - 1) % kLanguageCount
+                                                  : (o.language + 1) % kLanguageCount;
+                    break;
                 case kGraphics:
                     o.graphics = !o.graphics;
                     break;
@@ -1290,6 +1678,83 @@ void ps4_menu_run() {
                     break;
                 case kGpuAccuracy:
                     o.gpu_high = !o.gpu_high;
+                    break;
+                case kGpuDriver:
+                    o.driver = (pressed & kLeft) ? (driver_idx + int(drivers.size()) - 1) % int(drivers.size())
+                                                 : (driver_idx + 1) % int(drivers.size());
+                    o.gpu_layout = drivers[size_t(o.driver)].layout;
+                    o.radv_mode = drivers[size_t(o.driver)].radv_mode;
+                    o.gpu_trace = drivers[size_t(o.driver)].trace;
+                    break;
+                case kGpuLayout:
+                    o.gpu_layout = (pressed & kLeft) ? (o.gpu_layout + 2) % 3 : (o.gpu_layout + 1) % 3;
+                    break;
+                case kRadvDebug:
+                    o.radv_mode = (pressed & kLeft) ? (o.radv_mode + kDebugModeCount - 1) % kDebugModeCount
+                                                    : (o.radv_mode + 1) % kDebugModeCount;
+                    break;
+                case kGpuTrace:
+                    o.gpu_trace = !o.gpu_trace;
+                    break;
+                case kSaveDriver:
+                    if (pressed & kCross) {
+                        int n = 1;
+                        char name[32];
+                        do {
+                            snprintf(name, sizeof(name), "custom-%d", n++);
+                        } while (FileExists((std::string(name) + ".drv").c_str()) && n < 100);
+                        if (SaveDriverFile(name, o.gpu_layout, DebugFlags(o.radv_mode, active_drv.custom_debug),
+                                           o.gpu_trace)) {
+                            const std::vector<DriverProfile> updated = ListDrivers();
+                            for (size_t i = 0; i < updated.size(); i++)
+                                if (updated[i].file == std::string(name) + ".drv")
+                                    o.driver = int(i);
+                            ps4_launcher_toast((std::string("Saved driver: ") + name).c_str());
+                        } else {
+                            ps4_launcher_toast("Could not save the driver file");
+                        }
+                    }
+                    break;
+                case kDeleteDriver:
+                    if (pressed & kCross) {
+                        if (active_drv.builtin) {
+                            ps4_launcher_toast("Built-in drivers cannot be deleted");
+                        } else if (remove((std::string(kDriversDir) + active_drv.file).c_str()) == 0) {
+                            o.driver = 0;
+                            o.gpu_layout = drivers[0].layout;
+                            o.radv_mode = drivers[0].radv_mode;
+                            o.gpu_trace = drivers[0].trace;
+                            ps4_launcher_toast(("Deleted driver: " + active_drv.name).c_str());
+                        } else {
+                            ps4_launcher_toast("Could not delete the driver file");
+                        }
+                    }
+                    break;
+                case kClearGpuLogs:
+                    if (pressed & kCross) {
+                        const int n = ClearGpuLogs();
+                        char msg[64];
+                        snprintf(msg, sizeof(msg), "Cleared %d GPU log file%s", n, n == 1 ? "" : "s");
+                        ps4_launcher_toast(msg);
+                    }
+                    break;
+                case kPlayers:
+                    // 0 = auto (all pads), then 1..kMaxPlayers as a fixed upper limit.
+                    o.pad_players = (pressed & kLeft) ? (o.pad_players == 0 ? kMaxPlayers : o.pad_players - 1)
+                                                      : (o.pad_players == kMaxPlayers ? 0 : o.pad_players + 1);
+                    break;
+                case kPadOrder:
+                    o.pad_order = !o.pad_order;
+                    break;
+                case kPadType:
+                    o.pad_type = (pressed & kLeft) ? (o.pad_type + kPadTypeCount - 1) % kPadTypeCount
+                                                  : (o.pad_type + 1) % kPadTypeCount;
+                    break;
+                case kVibration:
+                    o.vibration = !o.vibration;
+                    break;
+                case kMotion:
+                    o.motion = !o.motion;
                     break;
                 case kButtons:
                     o.cross_is_a = !o.cross_is_a;
@@ -1417,9 +1882,12 @@ void ps4_menu_run() {
         g_game_path = std::string(kGamesDir) + games[size_t(game)];
     }
     ps4_status_set_menu(nullptr, 0);
-    char line[160];
-    snprintf(line, sizeof(line), "menu: start %.60s (multi-core %d, fastmem %d, cpu-unsafe %d, graphics %d)",
-             g_game_path.c_str(), o.multicore, o.fastmem, o.cpu_unsafe, o.graphics);
+    char line[256];
+    snprintf(line, sizeof(line),
+             "menu: start %.60s (multi-core %d, fastmem %d, cpu-unsafe %d, graphics %d, region %d, language %d, "
+             "gpu-layout %d, radv-mode %d, gpu-trace %d, players %d, pad-order %d, pad-type %d, vibration %d, motion %d)",
+             g_game_path.c_str(), o.multicore, o.fastmem, o.cpu_unsafe, o.graphics, o.region, o.language, o.gpu_layout,
+             o.radv_mode, o.gpu_trace, o.pad_players, o.pad_order, o.pad_type, o.vibration, o.motion);
     ps4_boot_trace(line);
 }
 

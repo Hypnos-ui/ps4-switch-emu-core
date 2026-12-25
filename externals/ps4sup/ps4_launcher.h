@@ -84,6 +84,9 @@ void ps4_loading_cache(unsigned done, unsigned total);
 void ps4_loading_starting_game();
 // The game stopped responding before its first frame: the loading screen shows it (detail: why).
 void ps4_loading_failed(const char* detail);
+// Controller manager: more pads were detected than the configured player count allows. Shows a
+// warning on the loading screen in place of the tip (unused pads, total pads, configured players).
+void ps4_loading_pad_warning(int unused, int total, int players);
 // In-game Home menu into a swap image (see vk_swapchain.cpp's overlay); capture: take src as the
 // new background.
 void ps4_status_draw_home(uint32_t* dst, const uint32_t* src, int pitch, const Ps4HomeMenu* menu, bool capture);
